@@ -1,9 +1,11 @@
 # Snapmark für Omarchy
 
-Bildschirmfoto aufnehmen und sofort beschriften. Ein Python/GTK4-Skript, nutzt Omarchys Bereichsauswahl.
+Bildschirmfoto aufnehmen und sofort beschriften. Ein Python/GTK4-Skript mit eigener Auswahl auf eingefrorenem Bild (braucht `grim`, `gtk4-layer-shell`).
 
     snapmark [smart|region|windows|fullscreen]   aufnehmen, dann Editor
     snapmark DATEI.png                           vorhandenes Bild bearbeiten
+
+Auswahl: ziehen = Bereich, Klick = Fenster, Klick daneben = ganzer Monitor, Esc oder Rechtsklick = abbrechen.
 
 Werkzeuge: Esc Auswählen, R Rechteck, E Ellipse, L Linie, A Pfeil, F Freihand, T Text,
 H Markieren, O Unkenntlich, I Zähler, C Zuschneiden (Enter übernimmt).

@@ -6,9 +6,12 @@
 """
 
 import copy
+import ctypes
 import io
+import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +21,9 @@ MODES = ("smart", "region", "windows", "fullscreen")
 
 
 def capture(mode):
-    """Nimmt über Omarchys Auswahl (eingefrorener Bildschirm) auf, liefert den Pfad oder None."""
+    """Liefert den Pfad der Aufnahme oder None. Ganzer Bildschirm über Omarchy, sonst eigene Auswahl."""
+    if mode != "fullscreen":
+        return pick(mode)
     tmp = tempfile.mkdtemp(prefix="snapmark-", dir=os.environ.get("XDG_RUNTIME_DIR"))
     env = dict(os.environ, OMARCHY_SCREENSHOT_DIR=tmp)
     # Seit Omarchy über omasnap aufnimmt, kommt kein Pfad mehr auf stdout:
@@ -46,22 +51,25 @@ if args and args[0] in ("-h", "--help"):
     print(__doc__.strip())
     sys.exit(0)
 if not args or args[0] in MODES:
-    SOURCE = capture(args[0] if args else "smart")
-    if not SOURCE:
-        sys.exit(0)
+    SOURCE = None  # wird beim Start aufgenommen
     SAVE_PATH = None  # neues Bild: erst beim Speichern ein Name im Bilderordner
 else:
     SOURCE = os.path.abspath(args[0])
     SAVE_PATH = SOURCE
 
-import gi  # noqa: E402  erst nach der Aufnahme laden, damit die Auswahl sofort kommt
+if SOURCE is None:
+    # Die Auswahl liegt als Layer über allem; die Bibliothek muss vor GTK geladen sein.
+    ctypes.CDLL("libgtk4-layer-shell.so")
+
+import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
 gi.require_version("Adw", "1")
 gi.require_version("PangoCairo", "1.0")
 import cairo  # noqa: E402
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Gtk4LayerShell, Pango, PangoCairo  # noqa: E402
 
 RED = (0.89, 0.11, 0.14, 1.0)
 WHITE = (1.0, 1.0, 1.0, 1.0)
@@ -306,6 +314,180 @@ def halo_stroke(cr, color, width, halo=(1, 1, 1, 0.95)):
     cr.set_source_rgba(*color)
     cr.set_line_width(width)
     cr.stroke()
+
+
+def pick(mode):
+    """Eigene Auswahl auf eingefrorenem Bild: ziehen = Bereich, Klick = Fenster, sonst ganzer Monitor."""
+    def hypr(what):
+        return json.loads(subprocess.run(["hyprctl", "-j", what], capture_output=True, text=True).stdout)
+
+    tmp = tempfile.mkdtemp(prefix="snapmark-", dir=os.environ.get("XDG_RUNTIME_DIR"))
+    mons = hypr("monitors")
+    aktiv = {m["activeWorkspace"]["id"] for m in mons}  # nur sichtbare Arbeitsflächen; "visible" gibt es in clients nicht
+    wins = [c for c in hypr("clients") if c["mapped"] and not c["hidden"] and c["workspace"]["id"] in aktiv]
+    wins.sort(key=lambda c: (not c["fullscreen"], not c["floating"], c["focusHistoryID"]))
+    cur = hypr("cursorpos")
+    files = [os.path.join(tmp, m["name"] + ".png") for m in mons]
+    if any(g.wait() != 0 for g in [subprocess.Popen(["grim", "-l", "0", "-o", m["name"], f]) for m, f in zip(mons, files)]) \
+            or not all(os.path.exists(f) for f in files):
+        shutil.rmtree(tmp, ignore_errors=True)  # grim gescheitert: nichts aufnehmen, Ordner nicht liegen lassen
+        return None
+
+    Gtk.init()
+    loop = GLib.MainLoop()
+    st = {"at": None, "drag": None, "out": None}  # at/drag: (Monitor, x, y) in Punkten des Monitors
+    areas = []
+
+    def window_at(m, x, y):
+        gx, gy = m["x"] + x, m["y"] + y
+        for c in wins:
+            (cx, cy), (cw, ch) = c["at"], c["size"]
+            if cx <= gx < cx + cw and cy <= gy < cy + ch:
+                return cx - m["x"], cy - m["y"], cw, ch
+        return None
+
+    def selection(m, w, h):
+        """Rechteck, das beim Loslassen aufgenommen würde, auf den Monitor begrenzt."""
+        if st["drag"] and st["drag"][0] is m and st["at"] and mode != "windows":
+            (_, ax, ay), (_, bx, by) = st["drag"], st["at"]
+            if math.dist((ax, ay), (bx, by)) >= 3:
+                r = min(ax, bx), min(ay, by), abs(bx - ax), abs(by - ay)
+            elif mode == "region":
+                return None
+            else:
+                r = window_at(m, ax, ay) or (0, 0, w, h)
+        elif st["at"] and st["at"][0] is m and mode != "region":
+            r = window_at(m, *st["at"][1:])
+            if not r:
+                return None if mode == "windows" else (0, 0, w, h)
+        else:
+            return None
+        x0, y0 = max(0, r[0]), max(0, r[1])
+        x1, y1 = min(w, r[0] + r[2]), min(h, r[1] + r[3])
+        return (x0, y0, x1 - x0, y1 - y0) if x1 - x0 >= 1 and y1 - y0 >= 1 else None
+
+    def redraw():
+        for a in areas:
+            a.queue_draw()
+
+    def close():
+        for a in areas:
+            a.get_root().destroy()
+        loop.quit()
+
+    def draw(area, cr, w, h, m, img):
+        k = img.get_width() / w
+        cr.save()
+        cr.scale(1 / k, 1 / k)
+        cr.set_source_surface(img, 0, 0)
+        cr.paint()
+        cr.restore()
+        sel = selection(m, w, h)
+        dragging = st["drag"] and st["drag"][0] is m
+        if sel and (dragging or sel[2:] != (w, h)):
+            cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+            cr.rectangle(0, 0, w, h)
+            cr.rectangle(*sel)
+            cr.set_source_rgba(0, 0, 0, 0.4)
+            cr.fill()
+            cr.rectangle(sel[0] + 0.5, sel[1] + 0.5, sel[2] - 1, sel[3] - 1)
+            halo_stroke(cr, ACCENT, 1.5)
+        if st["at"] and st["at"][0] is m:
+            # Fadenkreuz über den ganzen Monitor: dunkle Linie mit hellem Saum
+            x, y = round(st["at"][1]) + 0.5, round(st["at"][2]) + 0.5
+            cr.move_to(0, y)
+            cr.line_to(w, y)
+            cr.move_to(x, 0)
+            cr.line_to(x, h)
+            halo_stroke(cr, (0, 0, 0, 1), 1)
+            if dragging and sel:
+                label = f"{round(sel[2] * k)} × {round(sel[3] * k)}"
+                cr.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(13)
+                ext = cr.text_extents(label)
+                bw, bh = ext.width + 14, 24
+                bx = x + 12 if x + 12 + bw < w else x - 12 - bw
+                by = y + 12 if y + 12 + bh < h else y - 12 - bh
+                cr.rectangle(bx, by, bw, bh)
+                cr.set_source_rgba(0, 0, 0, 0.85)
+                cr.fill()
+                cr.set_source_rgba(1, 1, 1, 1)
+                cr.move_to(bx + 7 - ext.x_bearing, by + 17)
+                cr.show_text(label)
+
+    def moved(_ctrl, x, y, m):
+        st["at"] = (m, x, y)
+        redraw()
+
+    def drag_begin(_g, x, y, m):
+        st["drag"] = st["at"] = (m, x, y)
+        redraw()
+
+    def drag_end(_g, _dx, _dy, m, area, img):
+        sel = selection(m, area.get_width(), area.get_height())
+        st["drag"] = None
+        if not sel:
+            redraw()
+            return
+        k = img.get_width() / area.get_width()
+        x0, y0 = round(sel[0] * k), round(sel[1] * k)
+        w, h = max(1, round((sel[0] + sel[2]) * k) - x0), max(1, round((sel[1] + sel[3]) * k) - y0)
+        out = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)
+        cr = cairo.Context(out)
+        cr.set_source_surface(img, -x0, -y0)
+        cr.paint()
+        st["out"] = os.path.join(tmp, "aufnahme.png")
+        out.write_to_png(st["out"])
+        close()
+
+    def key(_ctrl, keyval, _code, _state):
+        if keyval == Gdk.KEY_Escape:
+            close()
+        return True
+
+    by_name = {g.get_connector(): g for g in Gdk.Display.get_default().get_monitors()}
+    for m, f in zip(mons, files):
+        img = cairo.ImageSurface.create_from_png(f)
+        os.remove(f)
+        if m["x"] <= cur["x"] < m["x"] + img.get_width() / m["scale"] and \
+                m["y"] <= cur["y"] < m["y"] + img.get_height() / m["scale"]:
+            st["at"] = (m, cur["x"] - m["x"], cur["y"] - m["y"])
+        win = Gtk.Window()
+        Gtk4LayerShell.init_for_window(win)
+        Gtk4LayerShell.set_namespace(win, "snapmark-auswahl")
+        Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
+        if by_name.get(m["name"]):  # GTK und Hyprland können den Anschluss verschieden benennen
+            Gtk4LayerShell.set_monitor(win, by_name[m["name"]])
+        for edge in (Gtk4LayerShell.Edge.TOP, Gtk4LayerShell.Edge.BOTTOM,
+                     Gtk4LayerShell.Edge.LEFT, Gtk4LayerShell.Edge.RIGHT):
+            Gtk4LayerShell.set_anchor(win, edge, True)
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
+        Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+        area = Gtk.DrawingArea()
+        area.set_cursor_from_name("crosshair")
+        area.set_draw_func(draw, m, img)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", moved, m)
+        motion.connect("motion", moved, m)
+        area.add_controller(motion)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", drag_begin, m)
+        drag.connect("drag-end", drag_end, m, area, img)
+        area.add_controller(drag)
+        cancel = Gtk.GestureClick(button=3)
+        cancel.connect("pressed", lambda *_: close())
+        area.add_controller(cancel)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", key)
+        win.add_controller(keys)
+        win.set_child(area)
+        areas.append(area)
+        win.present()
+
+    loop.run()
+    if not st["out"]:
+        os.rmdir(tmp)
+    return st["out"]
 
 
 def draw_handle(cr, x, y):
@@ -1263,4 +1445,8 @@ class App(Adw.Application):
 
 
 if __name__ == "__main__":
+    if SOURCE is None:
+        SOURCE = capture(args[0] if args else "smart")
+        if not SOURCE:
+            sys.exit(0)
     sys.exit(App().run([sys.argv[0]]))
